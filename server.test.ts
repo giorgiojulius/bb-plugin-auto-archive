@@ -41,6 +41,10 @@ function thread(overrides: Partial<TestThread> = {}): TestThread {
     visibility: "visible",
     status: "idle",
     parentThreadId: null,
+    lifecycleOwnerThreadId: null,
+    sourceThreadId: null,
+    hasPendingInteraction: false,
+    queuedWork: "none",
     latestAttentionAt: NOW - 3 * DAY_MS, // stale by default
     title: "Test thread",
     titleFallback: null,
@@ -54,11 +58,11 @@ describe("parseInactivityDays", () => {
     expect(parseInactivityDays("7")).toBe(7);
   });
 
-  it("falls back to 2 on garbage, empty, and sub-day values", () => {
-    expect(parseInactivityDays("abc")).toBe(2);
-    expect(parseInactivityDays("")).toBe(2);
-    expect(parseInactivityDays("0")).toBe(2);
-    expect(parseInactivityDays("-3")).toBe(2);
+  it("falls back to 30 on garbage, empty, and sub-day values", () => {
+    expect(parseInactivityDays("abc")).toBe(30);
+    expect(parseInactivityDays("")).toBe(30);
+    expect(parseInactivityDays("0")).toBe(30);
+    expect(parseInactivityDays("-3")).toBe(30);
   });
 });
 
@@ -159,11 +163,20 @@ describe("selectThreadsToArchive", () => {
   });
 });
 
-function makeHost(entries: TestThread[]) {
-  const host = createFakePluginHost({
-    pluginId: "auto-archive",
+function makeHost(
+  entries: TestThread[],
+  options: {
+    events?: (threadId: string, afterSeq?: string) => unknown[];
+    refreshed?: TestThread[];
+    cascade?: (threadId: string) => string[];
+    archive?: (threadId: string) => void;
+  } = {},
+) {
+  return createFakePluginHost({
+    pluginId: "auto-archive-protected",
     settings: {
-      inactivityDays: "2",
+      inactivityDays: "30",
+      archivePreexisting: false,
       archivePinned: false,
       archiveHidden: false,
       archiveRunning: false,
@@ -171,13 +184,51 @@ function makeHost(entries: TestThread[]) {
     },
     sdk: {
       threads: {
-        list: async (args?: { offset?: number }) =>
-          args?.offset ? [] : entries,
-        archive: async () => ({}),
+        list: async ({ archived, threadIds, offset = 0, limit = 100 } = {}) => {
+          const rows = threadIds ? options.refreshed ?? entries : entries;
+          return rows.filter((entry) =>
+            (entry.archivedAt !== null) === archived &&
+            (!threadIds || threadIds.includes(entry.id))
+          ).slice(offset, offset + limit);
+        },
+        experimental_listCascade: async ({ threadIds: [threadId] }) => ({
+          threads: [{ threadId, cascadeThreadIds: options.cascade?.(threadId) ?? [] }],
+        }),
+        events: {
+          list: async ({ threadId, afterSeq }: { threadId: string; afterSeq?: string }) =>
+            options.events?.(threadId, afterSeq) ?? [],
+        },
+        archive: async ({ threadId }: { threadId: string }) => {
+          options.archive?.(threadId);
+          return { ok: true, archivedThreadIds: [threadId] };
+        },
       },
     },
   });
-  return host;
+}
+
+function incoming(seq: number, requestId: string, retryOfRequestId?: string) {
+  return {
+    seq,
+    createdAt: NOW - 35 * DAY_MS,
+    type: "client/turn/requested",
+    data: { requestId, retryOfRequestId, initiator: "agent", senderThreadId: "th_sender" },
+  };
+}
+
+function turnEvent(
+  seq: number,
+  turnId: string,
+  type: "turn/input/accepted" | "turn/completed",
+  data: object,
+) {
+  return {
+    seq,
+    createdAt: NOW - 34 * DAY_MS,
+    scope: { kind: "turn", turnId },
+    type,
+    data,
+  };
 }
 
 describe("runSweep", () => {
@@ -202,7 +253,7 @@ describe("runSweep", () => {
       dryRun: false,
     });
     expect(harness.inspection.sdk.callsTo("threads.archive")).toEqual([
-      [{ threadId: "th_stale" }],
+      [expect.objectContaining({ threadId: "th_stale" })],
     ]);
     const lastSweep = await bb.storage.kv.get("last-sweep");
     expect(lastSweep).toMatchObject({ at: NOW, archived: 1 });
@@ -241,23 +292,107 @@ describe("runSweep", () => {
     ).toBe(true);
   });
 
-  it("continues past an archive failure and counts it", async () => {
-    const host = createFakePluginHost({
-      pluginId: "auto-archive",
-      sdk: {
-        threads: {
-          list: async () => [
-            thread({ id: "th_a" }),
-            thread({ id: "th_b" }),
-          ],
-          archive: async (args: { threadId: string }) => {
-            if (args.threadId === "th_a") throw new Error("boom");
-            return {};
-          },
-        },
+  it("requires 30 full days and preserves pinned threads and pending work", async () => {
+    const cutoff = NOW - 30 * DAY_MS;
+    const { bb, harness } = makeHost([
+      thread({ id: "th_ready", latestAttentionAt: cutoff }),
+      thread({ id: "th_recent", latestAttentionAt: cutoff + 1 }),
+      thread({ id: "th_pinned", latestAttentionAt: cutoff, pinnedAt: NOW - 1 }),
+      thread({ id: "th_waiting", latestAttentionAt: cutoff, queuedWork: "waiting" }),
+      thread({ id: "th_failed_queue", latestAttentionAt: cutoff, queuedWork: "failed" }),
+      thread({ id: "th_interaction", latestAttentionAt: cutoff, hasPendingInteraction: true }),
+    ]);
+
+    const stats = await runSweep(bb, config({ inactivityDays: 30 }), { now: NOW });
+
+    expect(stats).toMatchObject({ candidates: 1, archived: 1, errors: 0 });
+    expect(harness.inspection.sdk.callsTo("threads.archive")).toEqual([
+      [expect.objectContaining({ threadId: "th_ready" })],
+    ]);
+  });
+
+  it("keeps unresolved cross-thread requests and lets successful retries clear them", async () => {
+    const firstPage = [
+      ...Array.from({ length: 99 }, (_, index) => ({
+        ...incoming(index + 1, `req_${index}`),
+        data: { requestId: `req_${index}`, initiator: "user", senderThreadId: null },
+      })),
+      incoming(100, "req_original"),
+    ];
+    const failed = [
+      turnEvent(101, "turn_first", "turn/input/accepted", { clientRequestId: "req_original" }),
+      turnEvent(102, "turn_first", "turn/completed", { status: "failed" }),
+      turnEvent(103, "turn_other", "turn/completed", { status: "completed" }),
+    ];
+    const recovered = [
+      ...failed,
+      incoming(104, "req_retry", "req_original"),
+      turnEvent(105, "turn_retry", "turn/input/accepted", { clientRequestId: "req_retry" }),
+      turnEvent(106, "turn_retry", "turn/completed", { status: "completed" }),
+    ];
+    const cutoff = NOW - 30 * DAY_MS;
+    const { bb, harness } = makeHost([
+      thread({ id: "th_unanswered", latestAttentionAt: cutoff }),
+      thread({ id: "th_answered", latestAttentionAt: cutoff }),
+      thread({ id: "th_new_input", latestAttentionAt: cutoff }),
+    ], {
+      events: (threadId, afterSeq) => {
+        if (threadId === "th_new_input") return [{ ...incoming(1, "req_new"), createdAt: cutoff + 1 }];
+        if (afterSeq === undefined) return firstPage;
+        expect(afterSeq).toBe("100");
+        return threadId === "th_answered" ? recovered : failed;
       },
     });
-    const { bb } = host;
+
+    const stats = await runSweep(bb, config({ inactivityDays: 30 }), { now: NOW });
+
+    expect(stats).toMatchObject({ candidates: 1, archived: 1, errors: 0 });
+    expect(harness.inspection.sdk.callsTo("threads.archive")).toEqual([
+      [expect.objectContaining({ threadId: "th_answered" })],
+    ]);
+  });
+
+  it("protects a pinned descendant and a hidden dependent with an unanswered request", async () => {
+    const roots = ["th_parent", "th_owner", "th_clear"].map((id) => thread({ id }));
+    const { bb, harness } = makeHost([
+      ...roots,
+      thread({ id: "th_intermediate", parentThreadId: "th_parent", archivedAt: NOW - 1 }),
+      thread({ id: "th_pinned_child", parentThreadId: "th_intermediate", pinnedAt: NOW - 1 }),
+      thread({ id: "th_hidden_child", sourceThreadId: "th_owner", visibility: "hidden" }),
+      thread({ id: "th_clear_child", parentThreadId: "th_clear" }),
+    ], {
+      events: (id) => id === "th_hidden_child" ? [incoming(1, "req_child")] : [],
+      cascade: (id) => id === "th_clear" ? ["th_clear_child"] : [],
+    });
+
+    const stats = await runSweep(bb, config({ archiveHidden: true }), { now: NOW });
+
+    expect(stats).toMatchObject({ candidates: 1, archived: 1, errors: 0 });
+    expect(harness.inspection.sdk.callsTo("threads.archive")).toEqual([
+      [expect.objectContaining({ threadId: "th_clear" })],
+    ]);
+  });
+
+  it("rechecks the latest queue state and skips groups with newly discovered descendants", async () => {
+    const old = thread({ id: "th_queue_arrived" });
+    const newChild = thread({ id: "th_child_created" });
+    const { bb, harness } = makeHost([old, newChild], {
+      refreshed: [{ ...old, queuedWork: "waiting" }, newChild],
+      cascade: (id) => id === newChild.id ? ["th_unscanned_child"] : [],
+    });
+
+    expect(await runSweep(bb, config(), { now: NOW })).toMatchObject({
+      candidates: 0, archived: 0, errors: 0,
+    });
+    expect(harness.inspection.sdk.callsTo("threads.archive")).toEqual([]);
+  });
+
+  it("continues past an archive failure and counts it", async () => {
+    const { bb } = makeHost([thread({ id: "th_a" }), thread({ id: "th_b" })], {
+      archive(threadId) {
+        if (threadId === "th_a") throw new Error("boom");
+      },
+    });
     await plugin(bb);
 
     const stats = await runSweep(bb, config(), { now: NOW });
@@ -278,6 +413,7 @@ describe("factory registrations", () => {
     expect(harness.registrations.cli?.commands).toHaveLength(2);
     expect(Object.keys(harness.registrations.settingsDescriptors)).toEqual([
       "inactivityDays",
+      "archivePreexisting",
       "archivePinned",
       "archiveHidden",
       "archiveRunning",
@@ -303,13 +439,13 @@ describe("factory registrations", () => {
   it("sweeper archives backlog once the install guard has elapsed", async () => {
     const { bb, harness } = makeHost([thread({ id: "th_stale" })]);
     // Installed well before the stale thread's last activity.
-    await bb.storage.kv.set("installed-at", NOW - 10 * DAY_MS);
+    await bb.storage.kv.set("installed-at", NOW - 40 * DAY_MS);
     await plugin(bb);
 
     const { controller, done } = harness.behavior.runService("sweeper");
     await vi.waitFor(() => {
       expect(harness.inspection.sdk.callsTo("threads.archive")).toEqual([
-        [{ threadId: "th_stale" }],
+        [expect.objectContaining({ threadId: "th_stale" })],
       ]);
     });
     controller.abort();
@@ -324,8 +460,20 @@ describe("factory registrations", () => {
     const result = await harness.behavior.runCli(["status"]);
 
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain("threshold: 2 day(s)");
+    expect(result.stdout).toContain("threshold: 30 day(s)");
     expect(result.stdout).toContain("archived 1");
+  });
+
+  it("includes the pre-install backlog when explicitly enabled", async () => {
+    const { bb, harness } = makeHost([thread({ id: "th_stale" })]);
+    await bb.storage.kv.set("installed-at", Date.now());
+    await plugin(bb);
+    await harness.behavior.setSettings({ archivePreexisting: true });
+
+    const result = await harness.behavior.runCli(["run", "--dry-run"]);
+
+    expect(result.stdout).toContain("candidates 1, archived 0");
+    expect(harness.inspection.sdk.callsTo("threads.archive")).toEqual([]);
   });
 
   it("CLI run --dry-run overrides the config dry-run flag", async () => {

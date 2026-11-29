@@ -1,13 +1,7 @@
-# bb-plugin-auto-archive
+# Auto Archive (Protected)
 
 A BB plugin that keeps your thread list clean by **auto-archiving threads
-that have had no activity for a configurable number of days** (default 2).
-
-## Screenshots
-
-![auto-archive](docs/screenshot.png)
-
-*The plugin's settings page: inactivity threshold and archive policy.*
+that have had no activity for a configurable number of days** (default 30).
 
 ## What it's for
 
@@ -24,7 +18,8 @@ on, waiting on, or keeping handy gets touched.
 ## Quickstart
 
 ```sh
-bb plugin install git:https://github.com/slogsdon/bb-plugin-auto-archive.git
+bb plugin disable auto-archive # only if the original plugin is installed
+bb plugin install git:https://github.com/giorgiojulius/bb-plugin-auto-archive.git
 ```
 
 That's it — the plugin records an install timestamp and sweeps hourly. Check
@@ -40,23 +35,29 @@ bb auto-archive run --dry-run   # preview what the next sweep would archive
 A fresh install is deliberately conservative: it records when it was
 installed and **only considers threads that became idle after that point**.
 Threads that were already sitting idle in your backlog when you installed
-are never auto-archived, and nothing is touched until the full inactivity
-window has elapsed since install. So enabling it on a stale list of threads
-won't silently archive them behind your back.
+are excluded by default, and nothing is touched until the full inactivity
+window has elapsed since install. Enable `archivePreexisting` to apply the
+same threshold to those threads.
 
 ## What counts as activity
 
-The sweep uses bb's `latestAttentionAt` — the most recent turn completion,
-error, or thread creation. **Reading a thread, renaming it, or moving it
-between sections does not count as activity**, so merely opening a thread
-never keeps it alive.
+The sweep uses bb's attention timestamp, recent turn requests, and turn
+completions. Reading, renaming, and moving a thread between sections do
+not count as activity. A queued message or pending interaction protects
+the thread. For messages delivered by another agent thread, the receiving
+turn must complete successfully before auto-archiving can resume. A
+successful retry of that request also clears it.
+
+Every live thread affected by the archive must satisfy the same checks.
+This covers assigned children, lifecycle dependents, and hidden forks.
 
 A thread is only a candidate when *all* of these hold:
 
 | Condition | Default |
 | --- | --- |
-| No activity for the full window (`latestAttentionAt` older than threshold) | required |
-| Last activity happened **after** the plugin was installed | required |
+| No activity for the full inactivity window | required |
+| Last activity happened at or after plugin installation | required unless `archivePreexisting` |
+| No queued work, pending interaction, or unresolved request from another thread | required |
 | Root thread — child threads are never archived directly; they follow their parent's archive | required |
 | Not pinned | skipped unless `archivePinned` |
 | Not a hidden background-worker thread | skipped unless `archiveHidden` |
@@ -66,17 +67,17 @@ A thread is only a candidate when *all* of these hold:
 ## Configuration
 
 ```sh
-bb plugin config auto-archive set inactivityDays 3     # threshold (days), default 2
-bb plugin config auto-archive set archivePinned true   # also archive pinned threads
-bb plugin config auto-archive set archiveHidden true   # also archive hidden workers
-bb plugin config auto-archive set archiveRunning true  # also archive running work
-bb plugin config auto-archive set dryRun true          # log candidates, never archive
+bb plugin config auto-archive-protected set inactivityDays 30    # threshold (days), default 30
+bb plugin config auto-archive-protected set archivePreexisting true # include the pre-install backlog
+bb plugin config auto-archive-protected set archivePinned true   # also archive pinned threads
+bb plugin config auto-archive-protected set archiveHidden true   # also archive hidden workers
+bb plugin config auto-archive-protected set archiveRunning true  # also archive running work
+bb plugin config auto-archive-protected set dryRun true          # log candidates, never archive
 ```
 
 Settings are re-read on every sweep, so changes apply on the next hourly run
 without a reload. `dryRun` is the safe way to preview before enabling
-anything aggressive. New installs only watch threads that go idle after
-install; pre-existing idle threads are never archived.
+a sweep. First-install protection remains enabled by default.
 
 ## CLI
 
@@ -90,10 +91,11 @@ bb auto-archive status         # configuration + last sweep result
 
 - `bb.background.service("sweeper")` sweeps once on load, then sleeps until
   the next top-of-hour and repeats (abort-aware on reload/disable).
-- Each sweep pages through non-archived root threads, selects stale
-  candidates, archives them one at a time (a failure is logged and counted,
-  the rest continue), and records the outcome for `bb auto-archive status`.
-- Per-thread and per-sweep logs: `bb plugin logs auto-archive`.
+- Each sweep selects inactive roots, checks the affected threads and their
+  incoming requests, and archives eligible groups one at a time. A failed
+  eligibility check logs an error and keeps the group. Sweep totals are
+  available through `bb auto-archive status`.
+- Per-thread and per-sweep logs: `bb plugin logs auto-archive-protected`.
 
 ## Development
 

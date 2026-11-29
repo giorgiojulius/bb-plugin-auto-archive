@@ -6,6 +6,7 @@
 
 export const HOUR_MS = 60 * 60_000;
 export const DAY_MS = 24 * HOUR_MS;
+export const DEFAULT_INACTIVITY_DAYS = 30;
 
 /** Thread fields the sweep reads. Structurally compatible with bb's thread
  * list entries, so full entries satisfy this shape. */
@@ -15,9 +16,13 @@ export interface ThreadActivitySnapshot {
   pinnedAt: number | null;
   deletedAt: number | null;
   visibility: "visible" | "hidden";
-  status: "error" | "stopping" | "idle" | "starting" | "active";
+  status: "pending" | "error" | "stopping" | "idle" | "starting" | "active";
   parentThreadId: string | null;
+  lifecycleOwnerThreadId: string | null;
+  sourceThreadId: string | null;
   latestAttentionAt: number;
+  hasPendingInteraction: boolean;
+  queuedWork: "none" | "waiting" | "failed";
 }
 
 export interface SweepConfig {
@@ -45,65 +50,79 @@ export interface SweepStats {
   dryRun: boolean;
 }
 
-/**
- * Which threads to archive, in sweep order.
- *
- * A thread is a candidate when it has been completely quiet for the full
- * inactivity window:
- * - `latestAttentionAt` is bb's last-activity marker: the most recent turn
- *   completion, error, or creation time. It does not move on read-state or
- *   metadata changes, so opening a thread never counts as activity.
- * - Child threads are never selected directly: archiving a parent cascades
- *   to its children, and a child's attention timestamp does not advance on
- *   turn completion, so selecting children independently would misjudge
- *   them.
- * - Threads with work in flight (starting/active/stopping) are skipped
- *   unless `archiveRunning`, because archiving stops running work.
- * - Pinned and hidden threads are skipped unless opted in.
- * - A fresh install never nukes a pre-existing backlog: threads whose last
- *   activity (`latestAttentionAt`) predates `sinceInstallAt` are skipped,
- *   so only threads that become idle after install are ever candidates.
- *   Combined with the inactivity cutoff this also means nothing is archived
- *   until the full window has elapsed since install.
- */
+/** Roots are selected independently. Cascading archives must also check every
+ * live thread that bb would archive with the root. */
 export function selectThreadsToArchive<T extends ThreadActivitySnapshot>(
   threads: readonly T[],
   config: SweepConfig,
   now: number,
 ): T[] {
-  const cutoff = now - config.inactivityDays * DAY_MS;
-  const since = config.sinceInstallAt ?? 0;
-  return threads.filter((thread) => {
-    if (thread.archivedAt !== null || thread.deletedAt !== null) {
-      return false;
-    }
-    if (thread.parentThreadId !== null) {
-      return false;
-    }
-    if (thread.visibility === "hidden" && !config.archiveHidden) {
-      return false;
-    }
-    if (thread.pinnedAt !== null && !config.archivePinned) {
-      return false;
-    }
-    if (
-      thread.status !== "idle" &&
-      thread.status !== "error" &&
-      !config.archiveRunning
-    ) {
-      return false;
-    }
-    if (thread.latestAttentionAt < since) {
-      return false;
-    }
-    return thread.latestAttentionAt <= cutoff;
-  });
+  return threads.filter(
+    (thread) => thread.parentThreadId === null && canArchive(thread, config, now),
+  );
 }
 
-/** Parse the string `inactivityDays` setting; falls back to 2 on garbage. */
+export function canArchive(
+  thread: ThreadActivitySnapshot,
+  config: SweepConfig,
+  now: number,
+): boolean {
+  return (
+    thread.archivedAt === null &&
+    thread.deletedAt === null &&
+    (thread.visibility === "visible" || config.archiveHidden) &&
+    (thread.pinnedAt === null || config.archivePinned) &&
+    thread.status !== "pending" &&
+    (thread.status === "idle" || thread.status === "error" || config.archiveRunning) &&
+    !thread.hasPendingInteraction &&
+    thread.queuedWork === "none" &&
+    thread.latestAttentionAt >= config.sinceInstallAt &&
+    thread.latestAttentionAt <= now - config.inactivityDays * DAY_MS
+  );
+}
+
+/** bb archives assigned children, lifecycle dependents, and hidden forks.
+ * Archived intermediaries can still have live descendants. */
+export function indexArchiveDependents<T extends ThreadActivitySnapshot>(
+  threads: readonly T[],
+): Map<string, T[]> {
+  const dependents = new Map<string, T[]>();
+  for (const thread of threads) {
+    const owners = new Set([
+      thread.parentThreadId,
+      thread.lifecycleOwnerThreadId,
+      thread.visibility === "hidden" ? thread.sourceThreadId : null,
+    ]);
+    for (const owner of owners) {
+      if (owner === null) continue;
+      const existing = dependents.get(owner);
+      if (existing) existing.push(thread);
+      else dependents.set(owner, [thread]);
+    }
+  }
+  return dependents;
+}
+
+export function collectArchiveGroup<T extends ThreadActivitySnapshot>(
+  root: T,
+  dependents: ReadonlyMap<string, T[]>,
+): T[] {
+  const pending = [root];
+  const visited = new Set<string>();
+  const live: T[] = [];
+  for (let thread = pending.pop(); thread; thread = pending.pop()) {
+    if (visited.has(thread.id)) continue;
+    visited.add(thread.id);
+    if (thread.archivedAt === null) live.push(thread);
+    pending.push(...(dependents.get(thread.id) ?? []));
+  }
+  return live;
+}
+
+/** Parse the configured threshold, falling back to the default for invalid values. */
 export function parseInactivityDays(raw: string): number {
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 2;
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_INACTIVITY_DAYS;
 }
 
 /** Milliseconds until the next top-of-hour; exactly on the hour → a full hour. */

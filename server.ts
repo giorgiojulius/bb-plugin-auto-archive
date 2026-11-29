@@ -1,17 +1,13 @@
 // bb-plugin-auto-archive — backend entry.
 //
-// Sweeps all root threads on load and then hourly, archiving any that have
-// had no activity for the configured number of days. Activity is bb's
-// `latestAttentionAt` (last turn completion / error / creation) — reads and
-// metadata edits never count. Child threads are never archived directly:
-// archiving a parent cascades to its children.
-//
-// Everything destructive is configurable: pinned/hidden/running threads are
-// skipped by default, and a dry-run mode logs candidates without touching
-// them.
+// Sweeps inactive root threads and checks every thread in their archive group.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
-  HOUR_MS,
+  DAY_MS,
+  DEFAULT_INACTIVITY_DAYS,
+  canArchive,
+  collectArchiveGroup,
+  indexArchiveDependents,
   msUntilNextHour,
   parseInactivityDays,
   selectThreadsToArchive,
@@ -36,11 +32,7 @@ export interface RunSweepOptions {
 
 const PAGE_SIZE = 100;
 
-/**
- * Run one archive sweep: page through non-archived root threads (hidden
- * included so the config can decide), select stale ones, archive them, and
- * record the outcome in kv for `bb auto-archive status`.
- */
+/** Scan before archiving so writes cannot shift the offset-paginated list. */
 export async function runSweep(
   bb: BbPluginApi,
   config: ResolvedSweepConfig,
@@ -56,50 +48,151 @@ export async function runSweep(
     dryRun,
   };
 
-  // Collect candidates first, then archive: the list is offset-paged, and
-  // archiving mid-scan would shift the page window.
-  const candidates: { id: string; label: string }[] = [];
-  let offset = 0;
-  while (!options.signal?.aborted) {
-    const page = await bb.sdk.threads.list({
-      archived: false,
-      includeHidden: true,
-      hasParent: false,
-      limit: PAGE_SIZE,
-      offset,
-    });
-    stats.scanned += page.length;
-    candidates.push(
-      ...selectThreadsToArchive(page, config, now).map((thread) => ({
-        id: thread.id,
-        label: threadTitle(thread),
-      })),
-    );
-    if (page.length < PAGE_SIZE) break;
-    offset += PAGE_SIZE;
-  }
-  stats.candidates = candidates.length;
+  const live = await listThreads(bb, false, options.signal);
+  stats.scanned = live.length;
+  const roots = selectThreadsToArchive(live, config, now);
+  if (roots.length && !options.signal?.aborted) {
+    const archived = await listThreads(bb, true, options.signal);
+    const dependents = indexArchiveDependents([...live, ...archived]);
+    const cutoff = now - config.inactivityDays * DAY_MS;
+    for (const root of roots) {
+      if (options.signal?.aborted) break;
+      try {
+        const group = collectArchiveGroup(root, dependents);
+        if (!group.every((thread) => canArchive(thread, config, now))) continue;
 
-  for (const candidate of candidates) {
-    if (options.signal?.aborted) break;
-    if (dryRun) {
-      bb.log.info(`[dry-run] would archive ${candidate.id} — ${candidate.label}`);
-      continue;
-    }
-    try {
-      await bb.sdk.threads.archive({ threadId: candidate.id });
-      stats.archived += 1;
-      bb.log.info(`archived ${candidate.id} — ${candidate.label}`);
-    } catch (error) {
-      stats.errors += 1;
-      bb.log.error(
-        `failed to archive ${candidate.id} — ${errorMessage(error)}`,
-      );
+        // Inspect history only after cheap eligibility checks. Re-read the
+        // group before archiving because a thread can be pinned or receive
+        // work while its history is being inspected.
+        let eligible = true;
+        for (const thread of group) {
+          if (await hasRecentActivityOrUnansweredRequest(bb, thread.id, cutoff, options.signal)) {
+            eligible = false;
+            break;
+          }
+        }
+        if (!eligible || options.signal?.aborted) continue;
+
+        const cascade = await bb.sdk.threads.experimental_listCascade({
+          threadIds: [root.id],
+          action: "archive",
+          signal: options.signal,
+        });
+        const expected = cascade.threads[0];
+        const ids = new Set(group.map((thread) => thread.id));
+        if (!expected || expected.cascadeThreadIds.some((id) => !ids.has(id))) continue;
+
+        for (let offset = 0; offset < group.length; offset += PAGE_SIZE) {
+          const threadIds = group.slice(offset, offset + PAGE_SIZE).map((thread) => thread.id);
+          const current = await bb.sdk.threads.list({
+            threadIds,
+            includeHidden: true,
+            archived: false,
+            limit: PAGE_SIZE,
+            signal: options.signal,
+          });
+          if (
+            current.length !== threadIds.length ||
+            !current.every((thread) =>
+              canArchive(thread, config, now) &&
+              (thread.id !== root.id || thread.parentThreadId === null)
+            )
+          ) {
+            eligible = false;
+            break;
+          }
+        }
+        if (!eligible || options.signal?.aborted) continue;
+
+        stats.candidates += 1;
+        if (dryRun) {
+          bb.log.info(`[dry-run] would archive ${root.id} — ${threadTitle(root)}`);
+          continue;
+        }
+        const result = await bb.sdk.threads.archive({ threadId: root.id, signal: options.signal });
+        if (result.archivedThreadIds.includes(root.id)) {
+          stats.archived += 1;
+          bb.log.info(`archived ${root.id} — ${threadTitle(root)}`);
+        }
+      } catch (error) {
+        if (options.signal?.aborted) break;
+        stats.errors += 1;
+        bb.log.error(`failed to evaluate or archive ${root.id} — ${errorMessage(error)}`);
+      }
     }
   }
 
   await bb.storage.kv.set("last-sweep", { at: now, ...stats });
   return stats;
+}
+
+async function listThreads(bb: BbPluginApi, archived: boolean, signal?: AbortSignal) {
+  const threads = [];
+  while (!signal?.aborted) {
+    const page = await bb.sdk.threads.list({
+      archived,
+      includeHidden: true,
+      limit: PAGE_SIZE,
+      offset: threads.length,
+      signal,
+    });
+    threads.push(...page);
+    if (page.length < PAGE_SIZE) break;
+  }
+  return threads;
+}
+
+async function hasRecentActivityOrUnansweredRequest(
+  bb: BbPluginApi,
+  threadId: string,
+  cutoff: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const pending = new Set<string>();
+  const retries = new Map<string, string>();
+  const acceptedByTurn = new Map<string, string[]>();
+  let afterSeq: string | undefined;
+  while (!signal?.aborted) {
+    const page = await bb.sdk.threads.events.list({
+      threadId,
+      afterSeq,
+      order: "asc",
+      limit: String(PAGE_SIZE),
+      types: ["client/turn/requested", "turn/input/accepted", "turn/completed"],
+      signal,
+    });
+    for (const event of page) {
+      // Completion and incoming messages can be newer than the stored
+      // attention timestamp, especially on child threads.
+      if (event.createdAt > cutoff) return true;
+      if (event.type === "client/turn/requested") {
+        const { requestId, retryOfRequestId, senderThreadId, initiator } = event.data;
+        if (retryOfRequestId) {
+          retries.set(requestId, retries.get(retryOfRequestId) ?? retryOfRequestId);
+        }
+        if (initiator === "agent" && senderThreadId && senderThreadId !== threadId) {
+          pending.add(retries.get(requestId) ?? requestId);
+        }
+      } else if (event.type === "turn/input/accepted" && event.scope.kind === "turn") {
+        const { clientRequestId } = event.data;
+        if (clientRequestId) {
+          const { turnId } = event.scope;
+          const accepted = acceptedByTurn.get(turnId) ?? [];
+          accepted.push(retries.get(clientRequestId) ?? clientRequestId);
+          acceptedByTurn.set(turnId, accepted);
+        }
+      } else if (event.type === "turn/completed" && event.scope.kind === "turn") {
+        const { turnId } = event.scope;
+        if (event.data.status === "completed") {
+          for (const id of acceptedByTurn.get(turnId) ?? []) pending.delete(id);
+        }
+        acceptedByTurn.delete(turnId);
+      }
+    }
+    if (page.length < PAGE_SIZE) return pending.size > 0;
+    afterSeq = String(page[page.length - 1].seq);
+  }
+  return true;
 }
 
 export function threadTitle(thread: {
@@ -120,12 +213,15 @@ export default async function plugin(bb: BbPluginApi) {
     inactivityDays: {
       type: "string",
       label: "Inactivity threshold (days)",
+      description: "Archive eligible threads after this many full days without activity.",
+      default: String(DEFAULT_INACTIVITY_DAYS),
+    },
+    archivePreexisting: {
+      type: "boolean",
+      label: "Archive threads inactive before install",
       description:
-        "Archive threads whose last activity is older than this many days. " +
-        "Only threads that went idle AFTER this plugin was installed are " +
-        "ever archived — a pre-existing backlog is left untouched, and " +
-        "nothing happens until the threshold has elapsed since install.",
-      default: "2",
+        "Apply the inactivity threshold to threads that were already idle when the plugin was installed.",
+      default: false,
     },
     archivePinned: {
       type: "boolean",
@@ -168,7 +264,7 @@ export default async function plugin(bb: BbPluginApi) {
       archiveHidden: values.archiveHidden,
       archiveRunning: values.archiveRunning,
       dryRun: values.dryRun,
-      sinceInstallAt: installedAt,
+      sinceInstallAt: values.archivePreexisting ? 0 : installedAt,
     };
   }
 
@@ -232,10 +328,11 @@ export default async function plugin(bb: BbPluginApi) {
         const lines = [
           `threshold: ${config.inactivityDays} day(s)`,
           `archive pinned: ${config.archivePinned}`,
+          `archive pre-existing: ${config.sinceInstallAt === 0}`,
           `archive hidden: ${config.archiveHidden}`,
           `archive running: ${config.archiveRunning}`,
           `dry run: ${config.dryRun}`,
-          `installed: ${new Date(config.sinceInstallAt).toISOString()}`,
+          `installed: ${new Date(await ensureInstalledAt(bb)).toISOString()}`,
         ];
         if (last) {
           lines.push(
@@ -279,8 +376,7 @@ async function ensureInstalledAt(bb: BbPluginApi): Promise<number> {
   await bb.storage.kv.set(INSTALLED_AT_KEY, now);
   bb.log.info(
     `first run — recording install time ${new Date(now).toISOString()}; ` +
-      "threads that were already idle before install will never be " +
-      "auto-archived",
+      "the pre-install backlog is protected by default",
   );
   return now;
 }
