@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-auto-archive",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Auto-archives threads that have seen no activity for a configurable number of days.",
   "license": "MIT",
   "repository": {
@@ -9,8 +9,8 @@
   },
   "type": "module",
   "engines": {
-    "bb": ">=0.38",
-    "bbPluginSdk": ">=0.4.6"
+    "bb": ">=0.50.1",
+    "bbPluginSdk": ">=0.6.157"
   },
   "bb": {
     "name": "Auto Archive",
@@ -27,7 +27,7 @@
     "test": "vitest run"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.4.6",
+    "@get-bb/plugin-sdk": "0.6.157",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
