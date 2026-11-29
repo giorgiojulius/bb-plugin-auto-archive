@@ -58,11 +58,11 @@ describe("parseInactivityDays", () => {
     expect(parseInactivityDays("7")).toBe(7);
   });
 
-  it("falls back to 2 on garbage, empty, and sub-day values", () => {
-    expect(parseInactivityDays("abc")).toBe(2);
-    expect(parseInactivityDays("")).toBe(2);
-    expect(parseInactivityDays("0")).toBe(2);
-    expect(parseInactivityDays("-3")).toBe(2);
+  it("falls back to 30 on garbage, empty, and sub-day values", () => {
+    expect(parseInactivityDays("abc")).toBe(30);
+    expect(parseInactivityDays("")).toBe(30);
+    expect(parseInactivityDays("0")).toBe(30);
+    expect(parseInactivityDays("-3")).toBe(30);
   });
 });
 
@@ -173,9 +173,9 @@ function makeHost(
   } = {},
 ) {
   return createFakePluginHost({
-    pluginId: "auto-archive",
+    pluginId: "auto-archive-protected",
     settings: {
-      inactivityDays: "2",
+      inactivityDays: "30",
       archivePreexisting: false,
       archivePinned: false,
       archiveHidden: false,
@@ -439,7 +439,7 @@ describe("factory registrations", () => {
   it("sweeper archives backlog once the install guard has elapsed", async () => {
     const { bb, harness } = makeHost([thread({ id: "th_stale" })]);
     // Installed well before the stale thread's last activity.
-    await bb.storage.kv.set("installed-at", NOW - 10 * DAY_MS);
+    await bb.storage.kv.set("installed-at", NOW - 40 * DAY_MS);
     await plugin(bb);
 
     const { controller, done } = harness.behavior.runService("sweeper");
@@ -460,7 +460,7 @@ describe("factory registrations", () => {
     const result = await harness.behavior.runCli(["status"]);
 
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain("threshold: 2 day(s)");
+    expect(result.stdout).toContain("threshold: 30 day(s)");
     expect(result.stdout).toContain("archived 1");
   });
 

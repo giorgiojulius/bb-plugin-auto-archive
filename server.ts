@@ -4,6 +4,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   DAY_MS,
+  DEFAULT_INACTIVITY_DAYS,
   canArchive,
   collectArchiveGroup,
   indexArchiveDependents,
@@ -213,7 +214,7 @@ export default async function plugin(bb: BbPluginApi) {
       type: "string",
       label: "Inactivity threshold (days)",
       description: "Archive eligible threads after this many full days without activity.",
-      default: "2",
+      default: String(DEFAULT_INACTIVITY_DAYS),
     },
     archivePreexisting: {
       type: "boolean",

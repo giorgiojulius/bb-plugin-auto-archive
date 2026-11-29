@@ -6,6 +6,7 @@
 
 export const HOUR_MS = 60 * 60_000;
 export const DAY_MS = 24 * HOUR_MS;
+export const DEFAULT_INACTIVITY_DAYS = 30;
 
 /** Thread fields the sweep reads. Structurally compatible with bb's thread
  * list entries, so full entries satisfy this shape. */
@@ -118,10 +119,10 @@ export function collectArchiveGroup<T extends ThreadActivitySnapshot>(
   return live;
 }
 
-/** Parse the string `inactivityDays` setting; falls back to 2 on garbage. */
+/** Parse the configured threshold, falling back to the default for invalid values. */
 export function parseInactivityDays(raw: string): number {
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 2;
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_INACTIVITY_DAYS;
 }
 
 /** Milliseconds until the next top-of-hour; exactly on the hour → a full hour. */

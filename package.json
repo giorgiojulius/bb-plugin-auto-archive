@@ -1,11 +1,11 @@
 {
-  "name": "bb-plugin-auto-archive",
+  "name": "bb-plugin-auto-archive-protected",
   "version": "0.1.5",
   "description": "Auto-archives threads that have seen no activity for a configurable number of days.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/slogsdon/bb-plugin-auto-archive.git"
+    "url": "git+https://github.com/giorgiojulius/bb-plugin-auto-archive.git"
   },
   "type": "module",
   "engines": {
@@ -13,7 +13,7 @@
     "bbPluginSdk": ">=0.6.157"
   },
   "bb": {
-    "name": "Auto Archive",
+    "name": "Auto Archive (Protected)",
     "description": "Auto-archives threads that have seen no activity for a configurable number of days.",
     "branding": {
       "icon": "Archive"

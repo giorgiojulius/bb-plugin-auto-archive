@@ -1,13 +1,7 @@
-# bb-plugin-auto-archive
+# Auto Archive (Protected)
 
 A BB plugin that keeps your thread list clean by **auto-archiving threads
-that have had no activity for a configurable number of days** (default 2).
-
-## Screenshots
-
-![auto-archive](docs/screenshot.png)
-
-*The plugin's settings page: inactivity threshold and archive policy.*
+that have had no activity for a configurable number of days** (default 30).
 
 ## What it's for
 
@@ -24,7 +18,8 @@ on, waiting on, or keeping handy gets touched.
 ## Quickstart
 
 ```sh
-bb plugin install git:https://github.com/slogsdon/bb-plugin-auto-archive.git
+bb plugin disable auto-archive # only if the original plugin is installed
+bb plugin install git:https://github.com/giorgiojulius/bb-plugin-auto-archive.git
 ```
 
 That's it — the plugin records an install timestamp and sweeps hourly. Check
@@ -42,8 +37,7 @@ installed and **only considers threads that became idle after that point**.
 Threads that were already sitting idle in your backlog when you installed
 are excluded by default, and nothing is touched until the full inactivity
 window has elapsed since install. Enable `archivePreexisting` to apply the
-same threshold to those threads. So enabling it on a stale list of threads
-won't silently archive them behind your back.
+same threshold to those threads.
 
 ## What counts as activity
 
@@ -61,7 +55,7 @@ A thread is only a candidate when *all* of these hold:
 
 | Condition | Default |
 | --- | --- |
-| No activity for the full window (`latestAttentionAt` older than threshold) | required |
+| No activity for the full inactivity window | required |
 | Last activity happened at or after plugin installation | required unless `archivePreexisting` |
 | No queued work, pending interaction, or unresolved request from another thread | required |
 | Root thread — child threads are never archived directly; they follow their parent's archive | required |
@@ -73,12 +67,12 @@ A thread is only a candidate when *all* of these hold:
 ## Configuration
 
 ```sh
-bb plugin config auto-archive set inactivityDays 30    # threshold (days), default 2
-bb plugin config auto-archive set archivePreexisting true # include the pre-install backlog
-bb plugin config auto-archive set archivePinned true   # also archive pinned threads
-bb plugin config auto-archive set archiveHidden true   # also archive hidden workers
-bb plugin config auto-archive set archiveRunning true  # also archive running work
-bb plugin config auto-archive set dryRun true          # log candidates, never archive
+bb plugin config auto-archive-protected set inactivityDays 30    # threshold (days), default 30
+bb plugin config auto-archive-protected set archivePreexisting true # include the pre-install backlog
+bb plugin config auto-archive-protected set archivePinned true   # also archive pinned threads
+bb plugin config auto-archive-protected set archiveHidden true   # also archive hidden workers
+bb plugin config auto-archive-protected set archiveRunning true  # also archive running work
+bb plugin config auto-archive-protected set dryRun true          # log candidates, never archive
 ```
 
 Settings are re-read on every sweep, so changes apply on the next hourly run
@@ -101,7 +95,7 @@ bb auto-archive status         # configuration + last sweep result
   incoming requests, and archives eligible groups one at a time. A failed
   eligibility check logs an error and keeps the group. Sweep totals are
   available through `bb auto-archive status`.
-- Per-thread and per-sweep logs: `bb plugin logs auto-archive`.
+- Per-thread and per-sweep logs: `bb plugin logs auto-archive-protected`.
 
 ## Development
 
